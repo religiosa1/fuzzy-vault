@@ -1,7 +1,10 @@
 /// `fuzzy-vault`: ranked search over the notes of an Obsidian vault, printed as JSON lines.
 namespace fuzzy_vault
 
-priv const USAGE: str = "usage: fuzzy-vault [--archive] [--] VAULT... QUERY"
+/// Blood can't read `package.blood` at build time; a test keeps the two in step.
+pub const VERSION: str = "0.1.0"
+
+priv const USAGE: str = "usage: fuzzy-vault [--archive] [--] VAULT... QUERY\n       fuzzy-vault -v | --version"
 
 /// Longest line excerpt to print, in bytes.
 priv const MAX_EXCERPT: u64 = 240
@@ -128,6 +131,10 @@ priv fn to_row(file: NoteFile, content: str, words: Vec<Word>, hit: Hit) -> Row 
     }
 }
 
+pub fn asks_version(args: Vec<str>) -> bool {
+    args.len() == 1 && (args[0] == "-v" || args[0] == "--version")
+}
+
 /// Search the vaults; an empty query lists every note, most recently changed first.
 pub fn search(options: Options) -> Vec<Row> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let notes: Vec<NoteFile> = []
@@ -163,7 +170,12 @@ pub fn search(options: Options) -> Vec<Row> needs { std.sys.Fs, std.sys.Stdio } 
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let .Some(options) = parse_args(std.os.args()) else {
+    let args = std.os.args()
+    if asks_version(args) {
+        std.sys.Stdio.write_out("fuzzy-vault $VERSION\n") catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    let .Some(options) = parse_args(args) else {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }

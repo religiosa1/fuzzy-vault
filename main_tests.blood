@@ -19,6 +19,18 @@ test "arguments" {
     assert parse_args(["/a", ""]) is .Some(_)
 }
 
+test "version flags" {
+    assert asks_version(["-v"]) && asks_version(["--version"])
+    // still searchable
+    assert !asks_version(["/vault", "-v"])
+}
+
+test "the version matches package.blood" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.read_text("package.blood")?.contains("version: \"$VERSION\"")
+    }
+}
+
 test "walks notes only, best first, archive on demand" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         write_note("/v/ssh.md", "")?

@@ -6,6 +6,7 @@ This is meant to be a useful tool, but it's also an experiment: a way to play wi
 
 ```sh
 fuzzy-vault [--archive] [--] VAULT... QUERY
+fuzzy-vault -v | --version
 ```
 
 ## How it searches
