@@ -22,7 +22,15 @@ The score is the sum of the best match per word in each place: name 100, tag 60,
 
 Hidden folders and the vault's top-level `templates` and `attachments` are skipped. So is `archive`, unless `--archive` is given.
 
+## Install
+
+[Releases](https://github.com/religiosa1/fuzzy-vault/releases) have binaries for Linux x86-64 (needs a CPU with AVX2 and glibc 2.34 or newer) and Apple Silicon Macs (macOS 15 or newer). Unpack one and put `fuzzy-vault` in your `PATH`.
+
+The Mac binary isn't notarized. If macOS blocks it, run `xattr -d com.apple.quarantine fuzzy-vault`.
+
 ## Build
+
+Needs Blood and Clang 16 or newer.
 
 ```sh
 blood pkg fetch
