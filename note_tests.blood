@@ -1,0 +1,46 @@
+namespace fuzzy_vault
+
+priv fn texts(src: str, spans: Vec<Span>) -> str {
+    let out: Vec<str> = []
+    for span in spans { out.push(src[span.start..span.end].clone()) }
+    std.text.join(out, "|")
+}
+
+priv fn tags_of(src: str) -> str { texts(src, outline(src).tags) }
+
+priv fn headings_of(src: str) -> str { texts(src, outline(src).headings) }
+
+test "frontmatter tags in every list style" {
+    assert tags_of("---\ntags:\n  - linux\n  - \"сеть\"\ndate: 2026\n---\n") == "linux|сеть"
+    assert tags_of("---\ntags: [a/b, 'c-d']\n---\n") == "a/b|c-d"
+    assert tags_of("---\ntags: one, two\n---\n") == "one|two"
+    assert tags_of("---\ntags: []\n---\ntext") == ""
+    assert tags_of("---\r\ntags:\r\n- win\r\n---\r\n") == "win"
+}
+
+test "other frontmatter lists are not tags" {
+    assert tags_of("---\ntags:\n- a\naliases:\n- b\n---\n") == "a"
+}
+
+test "a rule at the top is not frontmatter" {
+    assert tags_of("---\ntags: a\ntext") == ""
+}
+
+test "inline tags" {
+    assert tags_of("see #linux and #сеть/vpn, #done") == "linux|сеть/vpn|done"
+    assert tags_of("issue #123, url/#anchor, `#code`, # title") == ""
+}
+
+test "headings" {
+    assert headings_of("# One\ntext\n### Два слова  \n#tag\n####### seven") == "One|Два слова"
+}
+
+test "code blocks hold neither tags nor headings" {
+    let src = "```sh\n# comment\necho #nope\n```\n# Real #yes\n~~~~\n# no\n~~~\n# no\n~~~~\n## End"
+    assert headings_of(src) == "Real #yes|End"
+    assert tags_of(src) == "yes"
+}
+
+test "empty note" {
+    assert tags_of("") == ""
+}

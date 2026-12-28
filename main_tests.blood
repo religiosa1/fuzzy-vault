@@ -1,0 +1,72 @@
+namespace fuzzy_vault
+
+priv fn names(archive: bool, query: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for row in search(Options { archive, vaults: ["/v"], query: query.clone() })? { out.push(row.name.clone()) }
+    std.text.join(out, "|")
+}
+
+priv fn write_note(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+test "arguments" {
+    let .Some(options) = parse_args(["--archive", "--", "/a", "/b", "--query"]) else { fail NotFound {} }
+    assert options.archive && options.vaults.len() == 2 && options.query == "--query"
+    assert parse_args(["/only-a-vault"]) is .None
+    assert parse_args(["--nope", "/a", "q"]) is .None
+    assert parse_args(["/a", ""]) is .Some(_)
+}
+
+test "walks notes only, best first, archive on demand" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        write_note("/v/ssh.md", "")?
+        write_note("/v/deep/er/other.md", "# About ssh")?
+        write_note("/v/archive/old ssh.md", "")?
+        write_note("/v/templates/ssh.md", "")?
+        write_note("/v/.trash/ssh.md", "")?
+        write_note("/v/attachments/ssh.md", "")?
+        write_note("/v/ssh.txt", "ssh")?
+        assert names(false, "ssh")? == "ssh|other"
+        assert names(true, "ssh")? == "ssh|old ssh|other"
+    }
+}
+
+test "a row points at the matching line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        write_note("/v/sub/Сеть.md", "---\ntags: [vpn, vpn]\n---\nпервая\nпро Фонарь дома\n")?
+        let rows = search(Options { archive: false, vaults: ["/v/"], query: "фонарь" })?
+        assert rows.len() == 1
+        assert rows[0].file == "/v/sub/Сеть.md"
+        assert rows[0].dir == "sub" && rows[0].name == "Сеть"
+        assert rows[0].line == 5 && rows[0].col == 7
+        assert rows[0].text == "про Фонарь дома" && rows[0].text_col == 0
+        assert rows[0].positions.len() == 12 && rows[0].positions[0] == 7
+        assert rows[0].tags.len() == 1
+    }
+}
+
+test "a match on the very first line still shows its text" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        write_note("/v/a.md", "фонарь дома")?
+        write_note("/v/фонарь.md", "дома")?
+        let rows = search(Options { archive: false, vaults: ["/v"], query: "фонарь" })?
+        assert rows[0].text == "" && rows[1].text == "фонарь дома"
+    }
+}
+
+test "a long line is cut around the match" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        write_note("/v/a.md", "${"я ".repeat(500)}фонарь${" я".repeat(500)}")?
+        let rows = search(Options { archive: false, vaults: ["/v"], query: "фонарь" })?
+        assert rows[0].text.contains("фонарь") && rows[0].text.len() <= 240
+        assert rows[0].text_col > 0 && rows[0].col > rows[0].text_col
+    }
+}
+
+test "a missing vault is an error" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert (try names(false, "x")).is_err()
+    }
+}

@@ -1,0 +1,11 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/fuzzy_vault
+/fuzzy-vault
+.ruff_cache/

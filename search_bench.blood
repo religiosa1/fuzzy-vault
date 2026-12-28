@@ -1,0 +1,51 @@
+/// Benchmarks over generated notes, without file access: `blood bench search_bench.blood`.
+namespace fuzzy_vault
+
+priv const NOTES: u64 = 150
+priv const SECTIONS: u64 = 12
+
+/// One of `NOTES` similar notes, about 3.5 KB of mixed Cyrillic and Latin text.
+priv fn sample_note(index: u64) -> str {
+    let out = "---\ntags: [linux, topic${index % 7}]\ndate: 2026-01-01\n---\n"
+    for section in 0..SECTIONS {
+        out.push("## Настройка сервиса $section\n\n")
+        out.push("Чтобы запустить сервис, нужно проверить конфигурацию и перечитать журнал.\n")
+        out.push("Restart the unit and look at the log, see #howto for details.\n")
+        out.push("```sh\n# a comment, not a heading\nsystemctl restart unit$section\n```\n\n")
+    }
+    // a rare word, so that the queries for it have few matches
+    if index % 25 == 0 { out.push("Подключение через SSH и Фонарь.\n") }
+    out
+}
+
+/// Time one query over all the notes, as one keypress in the picker would run it.
+priv fn bench_query(mut b: std.perf.Bencher, query: str) -> u64 {
+    let notes = [sample_note(i) for i in 0..NOTES]
+    let words = parse_query(query)
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let found: u64 = 0
+    while b.step() {
+        for note in notes {
+            if search_note(mut matcher, words, "Заметка о сервисах", note).is_some() { found = found.wrapping_add(1) }
+        }
+    }
+    found
+}
+
+pub fn bench_outline(mut b: std.perf.Bencher) -> u64 {
+    let note = sample_note(0)
+    let found: u64 = 0
+    while b.step() { found = found.wrapping_add(outline(note).headings.len()) }
+    found
+}
+
+pub fn bench_query_latin(mut b: std.perf.Bencher) -> u64 { bench_query(mut b, "ssh") }
+
+pub fn bench_query_cyrillic(mut b: std.perf.Bencher) -> u64 { bench_query(mut b, "фонарь") }
+
+pub fn bench_query_case_sensitive(mut b: std.perf.Bencher) -> u64 { bench_query(mut b, "Фонарь") }
+
+pub fn bench_query_two_words(mut b: std.perf.Bencher) -> u64 { bench_query(mut b, "linux ssh") }
+
+/// The slowest kind of query: one letter matches every note.
+pub fn bench_query_one_letter(mut b: std.perf.Bencher) -> u64 { bench_query(mut b, "с") }

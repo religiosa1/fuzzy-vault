@@ -1,0 +1,122 @@
+namespace fuzzy_vault
+
+priv fn score(query: str, name: str, content: str) -> i64 {
+    let matcher = fuzzy.Matcher.new(.Smart)
+    match search_note(mut matcher, parse_query(query), name, content) {
+        .Some(hit) => hit.score,
+        .None => 0,
+    }
+}
+
+/// The line a result opens at.
+priv fn opened(query: str, name: str, content: str) -> str {
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let .Some(hit) = search_note(mut matcher, parse_query(query), name, content) else { return "<no match>" }
+    content[hit.at..line_end(content, hit.at)]
+}
+
+test "lowercase finds any case, in every place" {
+    assert score("облака", "Облака", "") > 0
+    assert score("облака", "x", "---\ntags: Облака\n---\n") > 0
+    assert score("облака", "x", "# Облака") > 0
+    assert score("облака", "x", "Где ОБЛАКА?") > 0
+    assert score("zażółć", "x", "ZAŻÓŁĆ") > 0
+}
+
+test "a capital makes the word case-sensitive, in every place" {
+    assert score("Облака", "облака", "# облака\nоблака #облака") == 0
+    assert score("Облака", "Облака", "") > 0
+    assert score("Облака", "x", "мои Облака") > 0
+    assert score("Linux", "linux", "linux") == 0
+}
+
+test "case sensitivity is per word" {
+    assert score("Облака план", "Облака", "ПЛАН") > 0
+    assert score("Облака план", "облака", "ПЛАН") == 0
+}
+
+test "yo and ye are the same letter" {
+    assert score("зелен", "Зелёные", "") > 0
+    assert score("зелён", "Зелень", "") > 0
+    assert score("елка", "x", "Ёлка") > 0
+    assert score("Ёлка", "x", "Елка") > 0
+}
+
+test "names match fuzzily, text does not" {
+    assert score("грдв", "Городские велосипеды", "") > 0
+    assert score("грдв", "x", "Городские велосипеды") == 0
+}
+
+test "every word must match, each anywhere" {
+    let note = "---\ntags: linux\n---\nport forwarding"
+    assert score("linux ssh", "ssh", note) > 0
+    assert score("linux ssh port", "ssh", note) > 0
+    assert score("linux ssh missing", "ssh", note) == 0
+}
+
+test "places rank name, tag, heading, text" {
+    let name = score("ssh", "ssh", "")
+    let tag = score("ssh", "x", "#ssh")
+    let heading = score("ssh", "x", "# ssh")
+    let text = score("ssh", "x", "ssh")
+    assert name > tag && tag > heading && heading > text && text > 0
+}
+
+test "more places rank higher, by priority" {
+    let everywhere = score("ssh", "ssh", "# ssh\nssh #ssh")
+    let name_tag = score("ssh", "ssh", "#ssh")
+    let name_heading = score("ssh", "ssh", "# ssh")
+    let name_text = score("ssh", "ssh", "ssh")
+    let name = score("ssh", "ssh", "")
+    assert everywhere > name_tag && name_tag > name_heading && name_heading > name_text && name_text > name
+}
+
+test "repeating a word in one place adds nothing" {
+    assert score("ssh", "x", "ssh ssh ssh") == score("ssh", "x", "ssh")
+    assert score("ssh", "x", "#ssh #ssh") == score("ssh", "x", "#ssh")
+}
+
+test "tags and headings do not count as text too" {
+    assert score("ssh", "x", "#ssh ssh") > score("ssh", "x", "#ssh")
+    assert score("ssh", "x", "# ssh\nssh") > score("ssh", "x", "# ssh")
+}
+
+test "a hash searches tags only" {
+    assert score("#linux", "linux", "# linux\nlinux") == 0
+    assert score("#linux", "x", "---\ntags: [linux]\n---\n") > 0
+}
+
+test "opens at the best line" {
+    let note = "---\ntags: vpn\n---\nabout vpn\n## VPN setup"
+    assert opened("vpn", "x", note) == "VPN setup"
+    assert opened("about", "x", note) == "about vpn"
+    assert opened("name", "name", note) == "---"
+    assert opened("#vpn", "x", note) == "---"
+    assert opened("#vpn", "x", "vpn\nsee #vpn") == "vpn"
+}
+
+test "opens at the line with the most words" {
+    let note = "linux here\nssh there\nLinux and ssh together\n"
+    assert opened("linux ssh", "x", note) == "Linux and ssh together"
+}
+
+test "scattered letters in headings are noise" {
+    assert score("ssh", "x", "## Basic nested switch") == 0
+    assert score("облака", "x", "### Обзор полезных аналогов карты") == 0
+    assert score("systmd", "x", "## systemd units") > 0
+}
+
+test "names accept abbreviations in any script" {
+    assert score("грвл", "Городские велосипеды", "") > 0
+    assert score("grvl", "Gorodskie velosipedy", "") > 0
+}
+
+test "a poor name match loses to a good heading" {
+    assert score("rss", "x", "# RSS feeds") > score("rss", "mirrors of disks", "")
+}
+
+test "damaged UTF-8 is harmless" {
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let bytes: Vec<u8> = b"\xD0\xFF ok \xD1"
+    assert search_note(mut matcher, parse_query("ok"), "x", bytes).is_some()
+}

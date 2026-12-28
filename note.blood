@@ -1,0 +1,145 @@
+/// Finds the parts of a Markdown note that searching treats specially: tags and headings.
+namespace fuzzy_vault
+
+/// Half-open byte range inside a note.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub struct Outline {
+    /// Tag names, without the `#`.
+    pub tags: Vec<Span>,
+    /// Heading text, without the leading `#`s.
+    pub headings: Vec<Span>,
+    /// Where the text after the frontmatter starts.
+    pub body: u64,
+}
+
+/// End of the line starting at `from`, excluding its line break.
+pub fn line_end(src: [u8], from: u64) -> u64 {
+    std.bytes.find_byte(src, from, src.len(), '\n')
+}
+
+priv fn trim_span(src: [u8], span: Span) -> Span {
+    let start = span.start
+    let end = span.end
+    while start < end && std.bytes.is_space(src[start]) { start += 1 }
+    while end > start && std.bytes.is_space(src[end - 1]) { end -= 1 }
+    Span { start, end }
+}
+
+priv fn is_tag_byte(c: u8) -> bool {
+    // NOTE: every non-ASCII character counts as a letter, so `#tag…` keeps the ellipsis.
+    c >= 0x80 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        || c == '_' || c == '-' || c == '/'
+}
+
+/// Collect `#tag`s from one body line, skipping `inline code`.
+priv fn inline_tags(src: [u8], line: Span, mut tags: Vec<Span>) {
+    let in_code = false
+    let at = line.start
+    while at < line.end {
+        if src[at] == '`' { in_code = !in_code }
+        let opens = src[at] == '#' && !in_code && (at == line.start || std.bytes.is_space(src[at - 1]))
+        at += 1
+        if opens {
+            let start = at
+            let has_letter = false
+            while at < line.end && is_tag_byte(src[at]) {
+                // Obsidian doesn't treat `#123` as a tag
+                if src[at] < '0' || src[at] > '9' { has_letter = true }
+                at += 1
+            }
+            if has_letter { tags.push(Span { start, end: at }) }
+        }
+    }
+}
+
+/// Collect names from a frontmatter value: `a`, `a, b`, `[a, "b"]`.
+priv fn yaml_tags(src: [u8], value: Span, mut tags: Vec<Span>) {
+    let at = value.start
+    while at < value.end {
+        if is_tag_byte(src[at]) {
+            let start = at
+            while at < value.end && is_tag_byte(src[at]) { at += 1 }
+            tags.push(Span { start, end: at })
+        } else {
+            at += 1
+        }
+    }
+}
+
+/// Collect tags from the frontmatter; returns where the body starts.
+priv fn frontmatter(src: [u8], mut tags: Vec<Span>) -> u64 {
+    let first = trim_span(src, Span { start: 0, end: line_end(src, 0) })
+    if src[first.start..first.end] != b"---" { return 0 }
+    let found: Vec<Span> = []
+    let in_tags = false
+    let at = line_end(src, 0) + 1
+    while at < src.len() {
+        let end = line_end(src, at)
+        let line = src[at..end]
+        let content = trim_span(src, Span { start: at, end })
+        if src[content.start..content.end] == b"---" {
+            for tag in found { tags.push(tag) }
+            return std.num.min(end + 1, src.len())
+        }
+        if std.bytes.starts_with(line, b"tags:") {
+            in_tags = true
+            yaml_tags(src, Span { start: at + 5, end }, mut found)
+        } else if in_tags && content.start < content.end && src[content.start] == '-' {
+            yaml_tags(src, Span { start: content.start + 1, end }, mut found)
+        } else if content.start < content.end {
+            in_tags = false
+        }
+        at = end + 1
+    }
+    // no closing `---`: it was a horizontal rule, not a frontmatter
+    0
+}
+
+/// Text of an ATX heading (`## Title`), or `None` for any other line.
+priv fn heading(src: [u8], content: Span) -> Option<Span> {
+    let at = content.start
+    while at < content.end && src[at] == '#' { at += 1 }
+    let level = at - content.start
+    if level == 0 || level > 6 || at == content.end || !std.bytes.is_space(src[at]) { return .None }
+    .Some(trim_span(src, Span { start: at, end: content.end }))
+}
+
+/// Length of a run of three or more `fence` characters opening the line, else 0.
+priv fn fence_len(src: [u8], content: Span, fence: u8) -> u64 {
+    let at = content.start
+    while at < content.end && src[at] == fence { at += 1 }
+    if at - content.start >= 3 { at - content.start } else { 0 }
+}
+
+pub fn outline(src: [u8]) -> Outline {
+    let tags: Vec<Span> = []
+    let headings: Vec<Span> = []
+    let body = frontmatter(src, mut tags)
+    let at = body
+    let fence: u8 = 0
+    let opened: u64 = 0
+    while at < src.len() {
+        let end = line_end(src, at)
+        let content = trim_span(src, Span { start: at, end })
+        if opened > 0 {
+            let run = fence_len(src, content, fence)
+            // a closing fence is at least as long as the opening one, with nothing after it
+            if run >= opened && content.start + run == content.end { opened = 0 }
+        } else if content.start < content.end {
+            let c = src[content.start]
+            if c == '`' || c == '~' { opened = fence_len(src, content, c) }
+            fence = c
+            if opened == 0 {
+                if heading(src, content) is .Some(span) { headings.push(span) }
+                inline_tags(src, content, mut tags)
+            }
+        }
+        at = end + 1
+    }
+    Outline { tags, headings, body }
+}

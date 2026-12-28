@@ -1,0 +1,261 @@
+/// Matches a query against one note and scores it.
+///
+/// Every word must match somewhere: name, tag, heading or text. A note's score is the sum of the
+/// best match per word and place, so matching in more places always ranks higher.
+namespace fuzzy_vault
+
+/// Points for a perfect match in each place; a name outweighs a heading and text together.
+priv const NAME_WEIGHT: i64 = 100
+priv const TAG_WEIGHT: i64 = 60
+priv const HEADING_WEIGHT: i64 = 30
+priv const TEXT_WEIGHT: i64 = 10
+
+/// Scale of match quality: a perfect match scores this.
+priv const PERFECT: i64 = 1000
+/// Points per letter a fuzzy match may lose to gaps before it counts as noise. Names are short, so
+/// abbreviations like `грвл` are fine there; a long heading contains almost any three letters.
+priv const NAME_SLACK: i64 = 10
+priv const STRICT_SLACK: i64 = 2
+/// Quality of a text match starting mid-word.
+priv const MID_WORD: i64 = 700
+
+/// One query word. `#word` searches tags only.
+pub struct Word {
+    pub needle: Vec<u8>,
+    pub fold: fuzzy.CaseFold,
+    pub tag_only: bool,
+}
+
+pub struct Hit {
+    pub score: i64,
+    /// Byte offset in the note that best explains the match; 0 when only the name matched.
+    pub at: u64,
+    /// Matched bytes of the name, for highlighting.
+    pub name_positions: Vec<u64>,
+    pub tags: Vec<Span>,
+}
+
+/// Best match of one word in one place.
+@derive(Copy)
+priv struct Best {
+    priv quality: i64,
+    priv at: u64,
+}
+
+priv const MISS: Best = Best { quality: 0, at: 0 }
+
+/// Write `ё` as `е`. Both take two bytes, so offsets stay valid.
+pub fn plain_yo(src: [u8]) -> Vec<u8> {
+    let out = src.to_vec()
+    let at: u64 = 0
+    while at + 1 < out.len() {
+        if out[at] == 0xD1 && out[at + 1] == 0x91 {
+            out[at] = 0xD0
+            out[at + 1] = 0xB5
+        } else if out[at] == 0xD0 && out[at + 1] == 0x81 {
+            out[at + 1] = 0x95
+        }
+        at += 1
+    }
+    out
+}
+
+/// Lowercase in place, keeping every byte offset valid.
+/// NOTE: a letter whose lowercase takes a different number of bytes (`ẞ`, `K`) stays as it is.
+priv fn lowercase(mut text: Vec<u8>) {
+    let folded = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text[at]
+        if c < 0x80 {
+            if c >= 'A' && c <= 'Z' { text[at] = c + 32 }
+            at += 1
+        } else if c == 0xD0 && at + 1 < text.len() && text[at + 1] >= 0x90 {
+            // fast path for А-Я and а-п
+            let next = text[at + 1]
+            if next < 0xA0 {
+                text[at + 1] = next + 0x20
+            } else if next < 0xB0 {
+                text[at] = 0xD1
+                text[at + 1] = next - 0x20
+            }
+            at += 2
+        } else if c == 0xD1 && at + 1 < text.len() && text[at + 1] < 0x90 {
+            // р-я are lowercase already
+            at += 2
+        } else {
+            at += lowercase_scalar(mut text, at, mut folded)
+        }
+    }
+}
+
+/// Lowercase the character at `at`, using `folded` as scratch space; returns its length.
+priv fn lowercase_scalar(mut text: Vec<u8>, at: u64, mut folded: std.bytes.Bytes) -> u64 {
+    let decoded = std.bytes.decode_utf8_at(text, at) catch { std.Malformed { .. } => return 1 }
+    folded.clear()
+    if folded.push_scalar(std.text.fold_char(decoded.c)) == decoded.len {
+        for i in 0..decoded.len { text[at + i] = folded.byte(i) }
+    }
+    decoded.len
+}
+
+pub fn parse_query(query: str) -> Vec<Word> {
+    let words: Vec<Word> = []
+    for part in query.split_whitespace() {
+        let tag_only = part.len() > 1 && part.starts_with("#")
+        let needle = plain_yo(if tag_only { part[1..] } else { part })
+        // a capital anywhere in the word makes that word case-sensitive
+        let fold = fuzzy.fold_of(.Smart, needle)
+        words.push(Word { needle, fold, tag_only })
+    }
+    words
+}
+
+/// Turn a fuzzy score into quality: 1000 for a contiguous match at the very start, 0 for noise.
+priv fn quality(score: i64, needle: [u8], slack: i64) -> i64 {
+    let letters: i64 = 0
+    for c in needle { if c < 0x80 || c >= 0xC0 { letters += 1 } }
+    // pkg/fuzzy gives 16 per byte, 12 per adjacent pair and 16 for matching from the first byte.
+    // Drop the extra bytes of non-ASCII letters, or scattered cyrillic would look contiguous.
+    let earned = score - 28 * (needle.len().to_i64() - letters)
+    let perfect = 28 * letters + 4
+    // a contiguous match in the middle of a word loses 16
+    if perfect - earned > 16 + slack * letters { return 0 }
+    let ratio = std.num.max(earned, 0) * PERFECT / perfect
+    // cubed, so that a poor match in a name doesn't beat a good one elsewhere
+    ratio * ratio / PERFECT * ratio / PERFECT
+}
+
+priv fn best_span(mut matcher: fuzzy.Matcher, word: Word, src: [u8], spans: Vec<Span>) -> Best {
+    let best = MISS
+    for span in spans {
+        if matcher.score_only_folded(word.needle, src[span.start..span.end], word.fold) is .Some(score) {
+            let found = quality(score, word.needle, STRICT_SLACK)
+            if found > best.quality { best = Best { quality: found, at: span.start } }
+        }
+    }
+    best
+}
+
+/// First occurrence that starts a word, else the first one.
+priv fn best_text(word: Word, text: [u8]) -> Best {
+    let best = MISS
+    let from: u64 = 0
+    while from < text.len() {
+        let at = std.bytes.find(text, from, text.len(), word.needle)
+        if at == text.len() { break }
+        if at == 0 || !is_word_byte(text[at - 1]) { return Best { quality: PERFECT, at } }
+        if best.quality == 0 { best = Best { quality: MID_WORD, at } }
+        from = at + 1
+    }
+    best
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    c >= 0x80 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn lowercased(src: [u8]) -> Vec<u8> {
+    let out = src.to_vec()
+    lowercase(mut out)
+    out
+}
+
+/// Where the body line containing the most words starts matching, headings first.
+priv fn best_line(words: Vec<Word>, src: [u8], note: Outline) -> Option<u64> {
+    let folded = lowercased(src)
+    let best = MISS
+    let next_heading: u64 = 0
+    let line = note.body
+    while line < src.len() {
+        let end = line_end(src, line)
+        while next_heading < note.headings.len() && note.headings[next_heading].end < line { next_heading += 1 }
+        let is_heading = next_heading < note.headings.len() && note.headings[next_heading].start < end
+        let total: i64 = 0
+        let first = end
+        for word in words {
+            let text = if word.fold == .Fold { folded[line..end] } else { src[line..end] }
+            let found = if word.tag_only { MISS } else { best_text(word, text) }
+            if found.quality > 0 {
+                total += found.quality * (if is_heading { HEADING_WEIGHT } else { TEXT_WEIGHT })
+                first = std.num.min(first, line + found.at)
+            }
+        }
+        if total > best.quality { best = Best { quality: total, at: first } }
+        line = end + 1
+    }
+    if best.quality > 0 { .Some(best.at) } else { .None }
+}
+
+/// Byte offsets in `line` that the words match, for highlighting.
+pub fn line_positions(words: Vec<Word>, line: [u8]) -> Vec<u64> {
+    let src = plain_yo(line)
+    let folded = lowercased(src)
+    let positions: Vec<u64> = []
+    for word in words {
+        let found = if word.tag_only { MISS } else { best_text(word, if word.fold == .Fold { folded } else { src }) }
+        if found.quality > 0 {
+            for i in 0..word.needle.len() { positions.push(found.at + i) }
+        }
+    }
+    positions.sort()
+    positions
+}
+
+/// `src` with tags and headings blanked out, so they don't count as text too.
+priv fn text_only(src: [u8], note: Outline) -> Vec<u8> {
+    let out = src.to_vec()
+    for span in note.tags { for i in span.start..span.end { out[i] = ' ' } }
+    for span in note.headings { for i in span.start..span.end { out[i] = ' ' } }
+    out
+}
+
+/// Score a note, or `None` when some word matches nowhere.
+pub fn search_note(mut matcher: fuzzy.Matcher, words: Vec<Word>, name: str, content: [u8]) -> Option<Hit> {
+    let src = plain_yo(content)
+    let plain_name = plain_yo(name)
+    let note = outline(src)
+    let text = text_only(src, note)
+    let folded: Vec<u8> = []
+    if words.any({ word => word.fold == .Fold }) {
+        folded = lowercased(text)
+    }
+
+    let hit = Hit { score: 0, at: 0, name_positions: [], tags: [] }
+    // where to open when no line contains a word as typed
+    let fallback = MISS
+    for word in words {
+        let in_name: i64 = 0
+        if !word.tag_only {
+            let positions: Vec<u64> = []
+            if matcher.match_indices_folded_into(word.needle, plain_name, word.fold, mut positions) is .Some(score) {
+                in_name = quality(score, word.needle, NAME_SLACK)
+                if in_name > 0 {
+                    for position in positions { hit.name_positions.push(position) }
+                }
+            }
+        }
+        let in_tag = best_span(mut matcher, word, src, note.tags)
+        let in_heading = if word.tag_only { MISS } else { best_span(mut matcher, word, src, note.headings) }
+        let in_text = if word.tag_only {
+            MISS
+        } else if word.fold == .Fold {
+            best_text(word, folded)
+        } else {
+            best_text(word, text)
+        }
+        let score = in_name * NAME_WEIGHT + in_tag.quality * TAG_WEIGHT
+            + in_heading.quality * HEADING_WEIGHT + in_text.quality * TEXT_WEIGHT
+        if score == 0 { return .None }
+        hit.score += score
+        if in_heading.quality > fallback.quality {
+            fallback = in_heading
+        } else if in_tag.at >= note.body && fallback.quality == 0 {
+            fallback = in_tag
+        }
+    }
+    hit.at = best_line(words, src, note) ?? fallback.at
+    hit.name_positions.sort()
+    hit.tags = note.tags.clone()
+    .Some(hit)
+}

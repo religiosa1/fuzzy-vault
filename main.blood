@@ -1,0 +1,185 @@
+/// `fuzzy-vault`: ranked search over the notes of an Obsidian vault, printed as JSON lines.
+namespace fuzzy_vault
+
+priv const USAGE: str = "usage: fuzzy-vault [--archive] [--] VAULT... QUERY"
+
+/// Longest line excerpt to print, in bytes.
+priv const MAX_EXCERPT: u64 = 240
+/// Bytes of context to keep before the match, so that it stays visible in a narrow list.
+priv const MAX_LEAD: u64 = 40
+
+pub struct Options {
+    pub archive: bool,
+    pub vaults: Vec<str>,
+    pub query: str,
+}
+
+/// One printed result.
+@derive(std.Json)
+pub struct Row {
+    pub file: str,
+    /// Folder inside the vault, empty for its root.
+    pub dir: str,
+    pub name: str,
+    /// Byte offsets of the matched part of `name`.
+    pub name_positions: Vec<u64>,
+    pub tags: Vec<str>,
+    /// 1-based line and 0-based byte column to open at.
+    pub line: u64,
+    pub col: u64,
+    /// Byte offsets of the matches in that line.
+    pub positions: Vec<u64>,
+    /// Excerpt of the line, starting at byte `text_col`; empty when only the name or a tag matched.
+    pub text: str,
+    pub text_col: u64,
+    pub score: i64,
+}
+
+/// A note found while walking a vault.
+priv struct NoteFile {
+    priv path: str,
+    priv dir: str,
+    priv name: str,
+}
+
+/// Parse the arguments, or `None` when they make no sense.
+pub fn parse_args(args: Vec<str>) -> Option<Options> {
+    let options = Options { archive: false, vaults: [], query: "" }
+    let flags_done = false
+    for arg in args {
+        if !flags_done && arg == "--" {
+            flags_done = true
+        } else if !flags_done && arg == "--archive" {
+            options.archive = true
+        } else if !flags_done && arg.starts_with("--") {
+            return .None
+        } else {
+            options.vaults.push(arg.clone())
+        }
+    }
+    if options.vaults.len() < 2 { return .None }
+    options.query = options.vaults.pop() ?? ""
+    .Some(options)
+}
+
+priv fn skips_dir(name: str, at_root: bool, archive: bool) -> bool {
+    name.starts_with(".") || (at_root && (name == "templates" || name == "attachments" || (name == "archive" && !archive)))
+}
+
+/// List the notes under `root`/`dir`. Symlinks are not followed.
+priv fn collect(root: str, dir: str, archive: bool, mut notes: Vec<NoteFile>)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let full = if dir.is_empty() { root.clone() } else { std.path.join(root, dir) }
+    for entry in std.sys.Fs.list(full)? {
+        let name = entry.name
+        match entry.kind {
+            .Dir => {
+                if !skips_dir(name, dir.is_empty(), archive) {
+                    let below = if dir.is_empty() { name.clone() } else { std.path.join(dir, name) }
+                    collect(root, below, archive, mut notes)?
+                }
+            }
+            .File => {
+                if name.ends_with(".md") && !name.starts_with(".") {
+                    notes.push(NoteFile {
+                        path: std.path.join(full, name),
+                        dir: dir.clone(),
+                        name: name[..name.len() - 3].clone(),
+                    })
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Build the printed row for a note opening at byte `at`.
+priv fn to_row(file: NoteFile, content: str, words: Vec<Word>, hit: Hit) -> Row {
+    let start = std.bytes.rfind_byte(content[..hit.at], '\n')
+    let line_start = if start is .Some(newline) { newline + 1 } else { 0 }
+    let end = line_end(content, line_start)
+    let from = if hit.at - line_start > MAX_LEAD {
+        content.floor_char_boundary(hit.at - MAX_LEAD)
+    } else {
+        line_start
+    }
+    while from < end && std.bytes.is_space(content.byte(from)) { from += 1 }
+    let to = content.floor_char_boundary(std.num.min(from + MAX_EXCERPT, end))
+    let explained = hit.at > 0 || !line_positions(words, content[..line_end(content, 0)]).is_empty()
+    let tags: Vec<str> = []
+    for span in hit.tags {
+        let tag = content[span.start..span.end]
+        if !tags.any({ seen => seen == tag }) { tags.push(tag.clone()) }
+    }
+    Row {
+        file: file.path.clone(),
+        dir: file.dir.clone(),
+        name: file.name.clone(),
+        name_positions: hit.name_positions.clone(),
+        tags,
+        line: std.bytes.count_byte(content[..line_start], '\n') + 1,
+        col: hit.at - line_start,
+        positions: if explained { line_positions(words, content[line_start..end]) } else { [] },
+        text: if explained { content[from..to].clone() } else { "" },
+        text_col: from - line_start,
+        score: hit.score,
+    }
+}
+
+/// Search the vaults; an empty query lists every note, most recently changed first.
+pub fn search(options: Options) -> Vec<Row> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let notes: Vec<NoteFile> = []
+    for vault in options.vaults { collect(vault, "", options.archive, mut notes)? }
+
+    let words = parse_query(options.query)
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let rows: Vec<Row> = []
+    for file in notes {
+        try {
+            let content = std.text.from_utf8_lossy(std.sys.Fs.read(file.path)?)
+            if words.is_empty() {
+                let modified = std.sys.Fs.stat(file.path)?.modified.ns
+                rows.push(to_row(file, content, words, Hit { score: modified, at: 0, name_positions: [], tags: outline(content).tags }))
+            } else if search_note(mut matcher, words, file.name, content) is .Some(hit) {
+                rows.push(to_row(file, content, words, hit))
+            }
+        } catch {
+            // one unreadable note must not hide the others
+            std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("fuzzy-vault: can't read $path"),
+        }
+    }
+    rows.sort_by { a, b =>
+        match b.score.cmp(a.score) {
+            .Equal => match a.name.len().cmp(b.name.len()) {
+                .Equal => a.file.cmp(b.file),
+                shorter_first => shorter_first,
+            },
+            best_first => best_first,
+        }
+    }
+    rows
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(options) = parse_args(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        let out = std.bytes.Bytes.new()
+        for row in search(options)? {
+            out.push_str(std.json.encode(row))
+            out.push_byte('\n')
+        }
+        // the picker closes the pipe when the query changes
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(out)?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("fuzzy-vault: can't read $path")
+            1
+        }
+    }
+}
