@@ -1,0 +1,64 @@
+name: build
+
+on:
+  push:
+    branches: [master, ci]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-amd64
+            runner: ubuntu-24.04
+          # built for M1, so it runs on every Apple Silicon Mac
+          - target: macos-arm64
+            runner: macos-26
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # installs the compiler version pinned in package.blood
+      - uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: blood build fuzzy_vault.main -o fuzzy-vault
+      - name: Try the binary on a real file system
+        run: |
+          mkdir -p vault/sub
+          echo 'про Фонарь' > 'vault/sub/Ёлка.md'
+          ./fuzzy-vault vault елка | tee /dev/stderr | grep -q '"name":"Ёлка"'
+          ./fuzzy-vault vault фонарь | grep -q '"line":1'
+      - run: tar -czf fuzzy-vault-${{ matrix.target }}.tar.gz fuzzy-vault LICENSE README.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzzy-vault-${{ matrix.target }}
+          path: fuzzy-vault-${{ matrix.target }}.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check that the tag matches the package version
+        run: |
+          grep -qF "version: \"${TAG#v}\"" package.blood
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum *.tar.gz > SHA256SUMS.txt
+      - run: gh release create "$TAG" dist/* --verify-tag --generate-notes

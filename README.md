@@ -24,6 +24,7 @@ Hidden folders and the vault's top-level `templates` and `attachments` are skipp
 ## Build
 
 ```sh
+blood pkg fetch
 blood test
 blood build fuzzy_vault.main -o fuzzy-vault
 install -m755 fuzzy-vault ~/.local/bin/
